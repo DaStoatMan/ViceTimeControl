@@ -29,6 +29,9 @@ Close the game first.
 | ViceHook | `TimeControl.asi`, `TimeControl.manifest.ini` | The `mods` folder that has `ViceHook.dll` |
 | V.I.S.E. | `TimeControl.asi` | The `plugins` folder next to the program that runs the game, such as `vodka.exe` |
 
+Ports that load the `mods` folder themselves, such as LarpCity and LarpMoreBetter, work too: `TimeControl.asi` then starts
+itself on the script hook, about 5 seconds after the game's scripts begin to run. Use one script hook, not two.
+
 Start the game, load your save and press **PgUp**. The clock is left alone until you change something.
 
 To remove it, delete the `TimeControl` files from that folder.
@@ -65,7 +68,8 @@ while the game is closed. Every setting is explained in the file.
 
 Look at `TimeControl.log`, next to the plugin.
 
-- **There is no log:** the script hook never started the plugin. Check that it is in the right folder.
+- **There is no log:** neither the game port nor the script hook loaded the plugin. Check that it is in the right folder.
+- **The log says no script hook has started it:** the port loaded the plugin, but there is no `ViceHook.dll` in the game.
 - **The menu doesn't open:** the log says which key opens it, and on ViceHook also if something else uses that key.
 - **The menu says something else keeps changing the clock:** another mod or a mission has it. Your settings come back when it stops.
 - **The menu says the server sets the time:** you are on a VicePlayMP multiplayer server, which decides the time for everyone.

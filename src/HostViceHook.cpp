@@ -6,6 +6,8 @@
 
 #include <main.h>
 
+#include <mutex>
+
 #include "App.h"
 #include "Hosts.h"
 
@@ -93,9 +95,14 @@ void onUnload() {
 
 }  // namespace
 
-bool startOnViceHook() {
-    const HMODULE dll = GetModuleHandleW(L"ViceHook.dll");
-    if (g_app || !dll) return false;
+namespace {
+
+// Looks its functions up, once: the plugin's own thread and ViceHook's may both ask.
+bool lookUp(HMODULE dll) {
+    static std::mutex lock;
+    static bool done = false;
+    const std::lock_guard<std::mutex> hold(lock);
+    if (done) return true;
     bool all = true;
     const auto get = [&](auto& fn, const char* name, bool needed = true) {
         fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(reinterpret_cast<void*>(GetProcAddress(dll, name)));
@@ -122,6 +129,29 @@ bool startOnViceHook() {
         if (vh.logLine) vh.logLine("Time Control: this ViceHook is too old (0.9.1 or newer is needed)");
         return false;
     }
+    return done = true;
+}
+
+// Started by nobody else after this long in the game's frames. A script hook that loads the file calls it right away, but
+// ViceHook's scripts may run before it has gone through its mods folder.
+constexpr DWORD kGiveWayMs = 5000;
+
+void selfMain() {
+    vh.scriptWait(kGiveWayMs);
+    if (!claimGame(false))
+        for (;;) vh.scriptWait(60000);  // another copy runs; a script never ends
+    // This file is in its own folder: nobody made a copy.
+    g_app = new App(g_host, pluginFolder());
+    g_host.note = "started by itself: the game port loaded TimeControl.asi, not the script hook";
+    vh.keyboardHandlerRegister(onKey);
+    scriptMain();
+}
+
+}  // namespace
+
+bool startOnViceHook() {
+    const HMODULE dll = GetModuleHandleW(L"ViceHook.dll");
+    if (g_app || !dll || !lookUp(dll)) return false;
     // ViceHook may run a copy of the file from elsewhere; the ini is in the mods folder, where ViceHook.dll is.
     wchar_t path[1024];
     const std::wstring at(path, GetModuleFileNameW(dll, path, 1024));
@@ -130,6 +160,15 @@ bool startOnViceHook() {
     if (vh.unloadHandlerRegister) vh.unloadHandlerRegister(static_cast<HMODULE>(thisModule()), onUnload);
     vh.scriptRegister(static_cast<HMODULE>(thisModule()), scriptMain);
     return true;
+}
+
+// ViceHook doesn't unload a file it didn't load, so there is nothing to do before a reload.
+SelfStart startOnViceHookByItself() {
+    const HMODULE dll = GetModuleHandleW(L"ViceHook.dll");
+    if (!dll) return SelfStart::NoHookYet;
+    if (!lookUp(dll)) return SelfStart::TooOld;
+    vh.scriptRegister(static_cast<HMODULE>(thisModule()), selfMain);
+    return SelfStart::Registered;
 }
 
 bool runsOnViceHook() { return g_app != nullptr; }

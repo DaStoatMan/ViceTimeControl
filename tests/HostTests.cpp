@@ -1,5 +1,7 @@
 // Loads TimeControl.asi as each of the three script hooks does, opens its menu with keys and changes the clock.
-//   HostTests vicehook|vise|shvi <TimeControl.asi> <the stand-in ViceHook.dll>
+// "port" is a game port (LarpCity, LarpMoreBetter) whose own mods loader loads the .asi before ViceHook does: nothing of the
+// plugin is called. "twice" is that, and then ViceHook loads a copy of its own as well.
+//   HostTests vicehook|vise|shvi|port|twice <TimeControl.asi> <the stand-in ViceHook.dll>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -54,8 +56,8 @@ uint64_t native(uint64_t id, const std::vector<uint64_t>& a) {
 }
 
 // Has the plugin call FN where it imports the Windows function NAME.
-bool patch(const char* name, void* fn) {
-    auto* base = reinterpret_cast<uint8_t*>(GetModuleHandleW(L"TimeControl.asi"));
+bool patch(const char* name, void* fn, HMODULE module = nullptr) {
+    auto* base = reinterpret_cast<uint8_t*>(module ? module : GetModuleHandleW(L"TimeControl.asi"));
     const auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
     auto* d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
     bool patched = false;
@@ -99,6 +101,26 @@ Hook viceHook(const wchar_t* asi, const wchar_t* dll) {
     CHECK_EQ(std::string(info.name.data, info.name.len), "Time Control");
     return {reinterpret_cast<void (*)()>(fn(vh, "fakeFrame")), reinterpret_cast<void (*)(int, int)>(fn(vh, "fakeKey")),
             reinterpret_cast<void (*)()>(fn(vh, "fakeUnload")), reinterpret_cast<int (*)()>(fn(vh, "fakeBlocked"))};
+}
+
+// ---- ViceHook under a game port that loads the .asi files itself.
+HMODULE g_secondCopy;
+Hook port(const wchar_t* asi, const wchar_t* dll, const wchar_t* copy) {
+    const auto fn = [](HMODULE m, const char* name) { return reinterpret_cast<void*>(GetProcAddress(m, name)); };
+    CHECK(LoadLibraryW(asi) != nullptr);  // before ViceHook.dll, as T comes before V
+    CHECK(patch("GetModuleHandleW", reinterpret_cast<void*>(&moduleHandle)));
+    const HMODULE vh = g_fakeViceHook = LoadLibraryW(dll);
+    CHECK(vh != nullptr);
+    reinterpret_cast<void (*)(FakeGame*)>(fn(vh, "fakeStart"))(&g_game);
+    if (copy) {
+        g_secondCopy = LoadLibraryW(copy);
+        CHECK(g_secondCopy != nullptr);
+        CHECK(patch("GetModuleHandleW", reinterpret_cast<void*>(&moduleHandle), g_secondCopy));
+        reinterpret_cast<void (*)()>(fn(g_secondCopy, "ViceHookOnLoad"))();
+    }
+    // Without a copy ViceHook logs "already loaded: not loaded again" and calls nothing.
+    return {reinterpret_cast<void (*)()>(fn(vh, "fakeFrame")), reinterpret_cast<void (*)(int, int)>(fn(vh, "fakeKey")),
+            [] {}, reinterpret_cast<int (*)()>(fn(vh, "fakeBlocked"))};
 }
 
 // ---- V.I.S.E.
@@ -232,11 +254,15 @@ int wmain(int argc, wchar_t** argv) {
 
     // Keys only count while a window of this process is in front, which a test can't promise. So the plugin is told that
     // one is: its GetForegroundWindow comes from here.
-    g_fiber = hookName == L"vicehook" ? nullptr : new Fiber;
-    Hook hook = hookName == L"vicehook" ? viceHook(asi.c_str(), dll.c_str()) : hookName == L"vise" ? vise(asi.c_str(), dll.c_str()) : shvi(asi.c_str());
+    const bool byPort = hookName == L"port" || hookName == L"twice", onViceHook = byPort || hookName == L"vicehook";
+    const std::wstring copy = dir + L"copy.asi";
+    if (hookName == L"twice") CHECK(CopyFileW(argv[2], copy.c_str(), FALSE));
+    g_fiber = onViceHook ? nullptr : new Fiber;
+    Hook hook = byPort ? port(asi.c_str(), dll.c_str(), hookName == L"twice" ? copy.c_str() : nullptr) : hookName == L"vicehook" ? viceHook(asi.c_str(), dll.c_str()) : hookName == L"vise" ? vise(asi.c_str(), dll.c_str()) : shvi(asi.c_str());
 
     static HWND window = CreateWindowW(L"STATIC", L"game", WS_OVERLAPPEDWINDOW, 0, 0, 1600, 900, nullptr, nullptr, nullptr, nullptr);
     CHECK(patch("GetForegroundWindow", reinterpret_cast<void*>(static_cast<HWND (*)()>([] { return window; }))));
+    if (g_secondCopy) CHECK(patch("GetForegroundWindow", reinterpret_cast<void*>(static_cast<HWND (*)()>([] { return window; })), g_secondCopy));
 
     const auto run = [&](int ms) {
         for (int t = 0; t < ms; t += 10) {
@@ -254,7 +280,9 @@ int wmain(int argc, wchar_t** argv) {
         run(20);
     };
 
+    if (byPort) run(9000);  // it first gives the script hook time to load a copy of its own
     CHECK(has(g_game.logs, "PgUp opens the menu"));
+    CHECK(std::count_if(g_game.logs.begin(), g_game.logs.end(), [](const std::string& s) { return s.find("running on") != std::string::npos; }) == 1);
     CHECK(GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES);  // made beside the .asi
     run(1300);
     CHECK(g_game.pace == 2000 && g_game.texts.empty() && hook.blocked() == 0);
@@ -297,7 +325,7 @@ int wmain(int argc, wchar_t** argv) {
     // Another key for the menu, kept in the file
     press(VK_RETURN);
     press(VK_F10);
-    if (hookName == L"vicehook") CHECK(has(g_game.texts, "Also used by larp (its menu)"));
+    if (onViceHook) CHECK(has(g_game.texts, "Also used by larp (its menu)"));
     run(250);
     press(VK_PRIOR);
     CHECK(has(g_game.texts, "Time Control"));  // the old one does nothing
@@ -316,8 +344,13 @@ int wmain(int argc, wchar_t** argv) {
     logFile.close();
     hook.unload();
     if (hookName == L"vicehook") CHECK(g_game.pace == 2000);  // the game's own speed is back
+    if (hookName == L"vicehook") {  // and nothing keeps the file from being unloaded for a reload
+        FreeLibrary(GetModuleHandleW(L"TimeControl.asi"));
+        for (int i = 0; i < 100 && GetModuleHandleW(L"TimeControl.asi"); i++) Sleep(10);
+        CHECK(GetModuleHandleW(L"TimeControl.asi") == nullptr);
+    }
     CHECK(!g_game.outOfPlace && g_game.unknown == 0);
     for (const std::string& l : g_game.logs) printf("  log: %s\n", l.c_str());
 
-    return finish(hookName == L"vicehook" ? "ViceHook" : hookName == L"vise" ? "V.I.S.E." : "ScriptHook VI");
+    return finish(byPort ? "ViceHook, loaded by the port" : hookName == L"vicehook" ? "ViceHook" : hookName == L"vise" ? "V.I.S.E." : "ScriptHook VI");
 }
